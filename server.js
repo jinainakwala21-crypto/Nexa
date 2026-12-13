@@ -1,14 +1,21 @@
 const http = require('http');
-const net = require('net');
-const { WebSocketServer } = require('ws');
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+const { spawn } = require('child_process');
 
 const PORT = Number(process.env.PORT) || 3000;
 const UUID = (process.env.UUID || 'd342d11e-d424-4583-b36e-524ab1f0afa4').trim();
 const SUB_NAME = (process.env.SUB_NAME || 'MyNode').trim();
 const CUSTOM_DOMAIN = (process.env.DOMAIN || '').trim();
-const WS_PATH = (process.env.WS_PATH || '/').trim();
+const XHTTP_PATH = (process.env.XHTTP_PATH || '/xhttp').trim();
 
-const UUID_HEX = UUID.replace(/-/g, '').toLowerCase();
+const XRAY_BIN = '/tmp/xray';
+const XRAY_CONFIG = '/tmp/xray-config.json';
+const XRAY_PORT = 10000;
+
+let xrayProcess = null;
+let xrayReady = false;
 
 const CF_ENDPOINTS = [
   { host: '104.16.0.0', label: 'CF-01' },
@@ -23,6 +30,99 @@ const CF_ENDPOINTS = [
   { host: 'icook.hk', label: 'CF-10' }
 ];
 
+function extractFileFromZipBuffer(zipBuf, targetName) {
+  let eocdOffset = -1;
+  for (let i = zipBuf.length - 22; i >= Math.max(0, zipBuf.length - 65557); i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) throw new Error('Invalid ZIP: EOCD not found');
+
+  const cdCount = zipBuf.readUInt16LE(eocdOffset + 10);
+  let cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+
+  for (let i = 0; i < cdCount; i++) {
+    if (zipBuf.readUInt32LE(cdOffset) !== 0x02014b50) {
+      throw new Error('Invalid ZIP central directory');
+    }
+    const method = zipBuf.readUInt16LE(cdOffset + 10);
+    const compSize = zipBuf.readUInt32LE(cdOffset + 20);
+    const nameLen = zipBuf.readUInt16LE(cdOffset + 28);
+    const extraLen = zipBuf.readUInt16LE(cdOffset + 30);
+    const commentLen = zipBuf.readUInt16LE(cdOffset + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(cdOffset + 42);
+    const fileName = zipBuf.subarray(cdOffset + 46, cdOffset + 46 + nameLen).toString('utf8');
+
+    if (fileName === targetName) {
+      const lfhNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+      const lfhExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+      const compData = zipBuf.subarray(dataStart, dataStart + compSize);
+      if (method === 0) return compData;
+      if (method === 8) return zlib.inflateRawSync(compData);
+      throw new Error(`Unsupported ZIP compression method: ${method}`);
+    }
+
+    cdOffset += 46 + nameLen + extraLen + commentLen;
+  }
+  throw new Error(`File ${targetName} not found in ZIP`);
+}
+
+async function ensureXray() {
+  if (fs.existsSync(XRAY_BIN)) return;
+
+  const arch = process.arch === 'arm64' ? 'Xray-linux-arm64-v8a.zip' : 'Xray-linux-64.zip';
+  const url = `https://github.com/XTLS/Xray-core/releases/latest/download/${arch}`;
+  console.log(`Downloading Xray-core from ${url}...`);
+
+  const res = await fetch(url, { redirect: 'follow' });
+  if (!res.ok) {
+    throw new Error(`Failed to download Xray-core: HTTP ${res.status}`);
+  }
+  const zipBuf = Buffer.from(await res.arrayBuffer());
+  const xrayBuf = extractFileFromZipBuffer(zipBuf, 'xray');
+  fs.writeFileSync(XRAY_BIN, xrayBuf);
+  fs.chmodSync(XRAY_BIN, 0o755);
+  console.log('Xray-core extracted to', XRAY_BIN);
+}
+
+function startXray() {
+  const config = {
+    log: { loglevel: 'warning' },
+    inbounds: [
+      {
+        listen: '127.0.0.1',
+        port: XRAY_PORT,
+        protocol: 'vless',
+        settings: {
+          clients: [{ id: UUID }],
+          decryption: 'none'
+        },
+        streamSettings: {
+          network: 'xhttp',
+          xhttpSettings: {
+            path: XHTTP_PATH,
+            mode: 'auto'
+          }
+        }
+      }
+    ],
+    outbounds: [{ protocol: 'freedom', tag: 'direct' }]
+  };
+
+  fs.writeFileSync(XRAY_CONFIG, JSON.stringify(config, null, 2));
+  xrayProcess = spawn(XRAY_BIN, ['run', '-c', XRAY_CONFIG], { stdio: 'inherit' });
+  xrayReady = true;
+
+  xrayProcess.on('exit', (code) => {
+    xrayReady = false;
+    console.error(`Xray exited with code ${code}, restarting in 2s...`);
+    setTimeout(startXray, 2000);
+  });
+}
+
 function getActiveDomain(req) {
   if (CUSTOM_DOMAIN) return CUSTOM_DOMAIN;
   const hostHeader = req.headers['x-forwarded-host'] || req.headers.host || 'localhost';
@@ -30,7 +130,7 @@ function getActiveDomain(req) {
 }
 
 function buildNodes(domain) {
-  const encodedPath = encodeURIComponent(WS_PATH);
+  const encodedPath = encodeURIComponent(XHTTP_PATH);
   const nodes = [
     {
       name: `${SUB_NAME}-Direct`,
@@ -48,45 +148,8 @@ function buildNodes(domain) {
 
   return nodes.map((n) => ({
     ...n,
-    uri: `vless://${UUID}@${n.address}:${n.port}?encryption=none&security=tls&sni=${n.domain}&type=ws&host=${n.domain}&path=${encodedPath}#${encodeURIComponent(n.name)}`
+    uri: `vless://${UUID}@${n.address}:${n.port}?encryption=none&security=tls&sni=${n.domain}&type=xhttp&host=${n.domain}&path=${encodedPath}&mode=auto#${encodeURIComponent(n.name)}`
   }));
-}
-
-function buildClashYaml(nodes) {
-  const proxies = nodes.map((n) => [
-    `  - name: "${n.name}"`,
-    `    type: vless`,
-    `    server: ${n.address}`,
-    `    port: ${n.port}`,
-    `    uuid: ${UUID}`,
-    `    tls: true`,
-    `    servername: ${n.domain}`,
-    `    network: ws`,
-    `    ws-opts:`,
-    `      path: "${WS_PATH}"`,
-    `      headers:`,
-    `        Host: ${n.domain}`
-  ].join('\n')).join('\n');
-
-  const names = nodes.map((n) => `      - "${n.name}"`).join('\n');
-
-  return [
-    'port: 7890',
-    'allow-lan: true',
-    'mode: rule',
-    'log-level: info',
-    'proxies:',
-    proxies,
-    'proxy-groups:',
-    `  - name: "${SUB_NAME}"`,
-    '    type: url-test',
-    '    url: http://www.gstatic.com/generate_204',
-    '    interval: 300',
-    '    proxies:',
-    names,
-    'rules:',
-    `  - MATCH,${SUB_NAME}`
-  ].join('\n');
 }
 
 function buildSingboxJson(nodes) {
@@ -101,11 +164,9 @@ function buildSingboxJson(nodes) {
       server_name: n.domain
     },
     transport: {
-      type: 'ws',
-      path: WS_PATH,
-      headers: {
-        Host: n.domain
-      }
+      type: 'http',
+      host: [n.domain],
+      path: XHTTP_PATH
     }
   }));
 
@@ -128,6 +189,39 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname;
 
+  if (pathname.startsWith(XHTTP_PATH)) {
+    if (!xrayReady) {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('Xray starting');
+      return;
+    }
+
+    const proxyReq = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: XRAY_PORT,
+        path: req.url,
+        method: req.method,
+        headers: req.headers,
+        timeout: 0
+      },
+      (proxyRes) => {
+        res.writeHead(proxyRes.statusCode || 200, proxyRes.headers);
+        proxyRes.pipe(res);
+      }
+    );
+
+    proxyReq.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' });
+      }
+      res.end();
+    });
+
+    req.pipe(proxyReq);
+    return;
+  }
+
   if (pathname === '/' || pathname === '') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end('<!doctype html><html><head><meta charset="utf-8"><title>Service Online</title></head><body style="font-family:system-ui;max-width:600px;margin:60px auto;padding:0 16px"><h1>Service Running</h1><p>Status: OK</p></body></html>');
@@ -136,7 +230,7 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok' }));
+    res.end(JSON.stringify({ status: 'ok', xray: xrayReady }));
     return;
   }
 
@@ -145,12 +239,6 @@ const server = http.createServer((req, res) => {
     const nodes = buildNodes(domain);
     const target = (url.searchParams.get('target') || '').toLowerCase();
     const ua = (req.headers['user-agent'] || '').toLowerCase();
-
-    if (target === 'clash' || (!target && ua.includes('clash'))) {
-      res.writeHead(200, { 'Content-Type': 'text/yaml; charset=utf-8' });
-      res.end(buildClashYaml(nodes));
-      return;
-    }
 
     if (target === 'singbox' || (!target && (ua.includes('sing-box') || ua.includes('sfa')))) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -172,8 +260,7 @@ const server = http.createServer((req, res) => {
 <head><meta charset="utf-8"><title>${SUB_NAME} Subscription</title></head>
 <body style="font-family:system-ui;max-width:760px;margin:40px auto;padding:0 16px;line-height:1.6">
   <h2>${SUB_NAME} (${domain})</h2>
-  <p><strong>V2Ray / Shadowrocket / DarkTunnel / NekoBox:</strong><br><code>${baseUrl}?target=v2ray</code></p>
-  <p><strong>Clash / Mihomo:</strong><br><code>${baseUrl}?target=clash</code></p>
+  <p><strong>V2RayNG / V2RayN / Shadowrocket / NekoBox (XHTTP):</strong><br><code>${baseUrl}?target=v2ray</code></p>
   <p><strong>Sing-box:</strong><br><code>${baseUrl}?target=singbox</code></p>
   <h3>Nodes (${nodes.length})</h3>
   <pre style="background:#f4f4f5;padding:12px;border-radius:8px;overflow:auto">${nodes.map((n) => n.uri).join('\n')}</pre>
@@ -186,145 +273,17 @@ const server = http.createServer((req, res) => {
   res.end('Not Found');
 });
 
-const wss = new WebSocketServer({ noServer: true });
+server.requestTimeout = 0;
+server.headersTimeout = 0;
 
-server.on('upgrade', (req, socket, head) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  if (url.pathname !== WS_PATH) {
-    socket.destroy();
-    return;
-  }
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit('connection', ws, req);
+ensureXray()
+  .then(() => {
+    startXray();
+    server.listen(PORT, () => {
+      console.log(`Server listening on port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('Startup error:', err);
+    process.exit(1);
   });
-});
-
-wss.on('connection', (ws) => {
-  let remoteSocket = null;
-  let remoteConnected = false;
-  let headerParsed = false;
-  const pendingChunks = [];
-
-  ws.on('message', (msg) => {
-    const buf = Buffer.isBuffer(msg) ? msg : Buffer.from(msg);
-
-    if (headerParsed) {
-      if (remoteConnected && remoteSocket && !remoteSocket.destroyed) {
-        remoteSocket.write(buf);
-      } else {
-        pendingChunks.push(buf);
-      }
-      return;
-    }
-
-    try {
-      if (buf.length < 24) {
-        ws.close();
-        return;
-      }
-
-      const version = buf[0];
-      const clientUuid = buf.subarray(1, 17).toString('hex').toLowerCase();
-      if (clientUuid !== UUID_HEX) {
-        ws.close();
-        return;
-      }
-
-      const addonLen = buf[17];
-      let offset = 18 + addonLen;
-      if (buf.length < offset + 4) {
-        ws.close();
-        return;
-      }
-
-      const cmd = buf[offset];
-      if (cmd !== 1) {
-        ws.close();
-        return;
-      }
-      offset += 1;
-
-      const targetPort = buf.readUInt16BE(offset);
-      offset += 2;
-
-      const addrType = buf[offset];
-      offset += 1;
-
-      let targetHost = '';
-      if (addrType === 1) {
-        targetHost = Array.from(buf.subarray(offset, offset + 4)).join('.');
-        offset += 4;
-      } else if (addrType === 2) {
-        const domainLen = buf[offset];
-        offset += 1;
-        targetHost = buf.subarray(offset, offset + domainLen).toString('utf8');
-        offset += domainLen;
-      } else if (addrType === 3) {
-        const parts = [];
-        for (let i = 0; i < 16; i += 2) {
-          parts.push(buf.readUInt16BE(offset + i).toString(16));
-        }
-        targetHost = parts.join(':');
-        offset += 16;
-      } else {
-        ws.close();
-        return;
-      }
-
-      headerParsed = true;
-      const initialPayload = buf.subarray(offset);
-      if (initialPayload.length > 0) {
-        pendingChunks.push(initialPayload);
-      }
-
-      remoteSocket = net.connect({ host: targetHost, port: targetPort }, () => {
-        remoteConnected = true;
-        if (ws.readyState === ws.OPEN) {
-          ws.send(Buffer.from([version, 0]));
-        }
-        while (pendingChunks.length > 0) {
-          const chunk = pendingChunks.shift();
-          if (remoteSocket && !remoteSocket.destroyed) {
-            remoteSocket.write(chunk);
-          }
-        }
-      });
-
-      remoteSocket.on('data', (chunk) => {
-        if (ws.readyState === ws.OPEN) {
-          ws.send(chunk);
-        }
-      });
-
-      remoteSocket.on('close', () => {
-        if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
-          ws.close();
-        }
-      });
-
-      remoteSocket.on('error', () => {
-        if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
-          ws.close();
-        }
-      });
-    } catch {
-      ws.close();
-    }
-  });
-
-  ws.on('close', () => {
-    if (remoteSocket && !remoteSocket.destroyed) {
-      remoteSocket.destroy();
-    }
-  });
-
-  ws.on('error', () => {
-    if (remoteSocket && !remoteSocket.destroyed) {
-      remoteSocket.destroy();
-    }
-  });
-});
-
-server.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
-});
