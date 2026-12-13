@@ -1,6 +1,6 @@
 const http = require('http');
 const net = require('net');
-const { WebSocketServer, createWebSocketStream } = require('ws');
+const { WebSocketServer } = require('ws');
 
 const PORT = Number(process.env.PORT) || 3000;
 const UUID = (process.env.UUID || 'd342d11e-d424-4583-b36e-524ab1f0afa4').trim();
@@ -201,11 +201,23 @@ server.on('upgrade', (req, socket, head) => {
 
 wss.on('connection', (ws) => {
   let remoteSocket = null;
+  let remoteConnected = false;
   let headerParsed = false;
+  const pendingChunks = [];
 
-  ws.once('message', (msg) => {
+  ws.on('message', (msg) => {
+    const buf = Buffer.isBuffer(msg) ? msg : Buffer.from(msg);
+
+    if (headerParsed) {
+      if (remoteConnected && remoteSocket && !remoteSocket.destroyed) {
+        remoteSocket.write(buf);
+      } else {
+        pendingChunks.push(buf);
+      }
+      return;
+    }
+
     try {
-      const buf = Buffer.isBuffer(msg) ? msg : Buffer.from(msg);
       if (buf.length < 24) {
         ws.close();
         return;
@@ -259,22 +271,42 @@ wss.on('connection', (ws) => {
         return;
       }
 
-      const initialPayload = buf.subarray(offset);
       headerParsed = true;
+      const initialPayload = buf.subarray(offset);
+      if (initialPayload.length > 0) {
+        pendingChunks.push(initialPayload);
+      }
 
       remoteSocket = net.connect({ host: targetHost, port: targetPort }, () => {
-        ws.send(Buffer.from([version, 0]));
-        if (initialPayload.length > 0) {
-          remoteSocket.write(initialPayload);
+        remoteConnected = true;
+        if (ws.readyState === ws.OPEN) {
+          ws.send(Buffer.from([version, 0]));
         }
-        const wsStream = createWebSocketStream(ws);
-        wsStream.on('error', () => remoteSocket && remoteSocket.destroy());
-        remoteSocket.on('error', () => ws.close());
-        wsStream.pipe(remoteSocket);
-        remoteSocket.pipe(wsStream);
+        while (pendingChunks.length > 0) {
+          const chunk = pendingChunks.shift();
+          if (remoteSocket && !remoteSocket.destroyed) {
+            remoteSocket.write(chunk);
+          }
+        }
       });
 
-      remoteSocket.on('error', () => ws.close());
+      remoteSocket.on('data', (chunk) => {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(chunk);
+        }
+      });
+
+      remoteSocket.on('close', () => {
+        if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+          ws.close();
+        }
+      });
+
+      remoteSocket.on('error', () => {
+        if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+          ws.close();
+        }
+      });
     } catch {
       ws.close();
     }
